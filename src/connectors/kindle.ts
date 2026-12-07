@@ -10,15 +10,21 @@ import {
   type FionaDevice,
 } from './kindle-fiona.js';
 import { MobiError, palmDocTextLength } from './kindle-mobi.js';
+import { BODY_BYTES_ENTRY, loadEpubMap, redactEpub, saveEpubMap, type TextEpub } from './bookfusion-epub.js';
+import { libraryReferenceEpub } from '../models/library.js';
+import { documentMeta, setMatchNote } from './store.js';
+import { resolveKindlePosition, type Resolution, type Unresolved } from './kindle-resolve.js';
 import { ConnectorOperationError } from './types.js';
 import type {
   Connector,
+  ConnectorContext,
   Credential,
   DocumentMeta,
   ExternalBook,
   HttpTransport,
   InboundChange,
   Match,
+  OutboundEvent,
   PushResult,
   ValidateResult,
 } from './types.js';
@@ -104,6 +110,12 @@ export function parseExternalId(externalId: string): { type: FionaContentType; a
 const rulerCache = new Map<string, number>();
 const RULER_CACHE_MAX = 500;
 const rulerFailures = new Map<string, string>();
+// A download that failed for a transient-looking reason (429, 5xx) is not repeated at every poll:
+// Amazon answered HTTP 500 to the device-code credential every time, which would otherwise mean a
+// whole-book request every five minutes. In-memory, so a restart tries again.
+const RULER_BACKOFF_MS = 3_600_000;
+const rulerBackoffUntil = new Map<string, number>();
+const rulerBackedOff = (asin: string) => (rulerBackoffUntil.get(asin) ?? 0) > Date.now();
 
 class RulerUnavailableError extends Error {
   constructor(message: string) {
@@ -130,6 +142,7 @@ async function rulerFor(
   }
   const priorFailure = rulerFailures.get(asin);
   if (priorFailure) throw new RulerUnavailableError(priorFailure);
+  if (rulerBackedOff(asin)) throw new RulerUnavailableError(`kindle: the converted book (${asin}) failed to download a moment ago; not asking again yet`);
 
   let content: Buffer;
   try {
@@ -140,7 +153,11 @@ async function rulerFor(
       rulerFailures.set(asin, msg);
       throw new RulerUnavailableError(msg);
     }
-    throw err; // transient (network, 429, 5xx) — not cached, retried next time
+    if (err instanceof FionaError && (err.status === 429 || (err.status != null && err.status >= 500))) {
+      if (rulerBackoffUntil.size > 1000) rulerBackoffUntil.clear();
+      rulerBackoffUntil.set(asin, Date.now() + RULER_BACKOFF_MS);
+    }
+    throw err; // transient (network, 429, 5xx) — retried after the back-off
   }
   let length: number;
   try {
@@ -341,6 +358,76 @@ async function lookup(
   return null;
 }
 
+// A reference EPUB that could not be had is not asked for again at every poll. In-memory, so a
+// restart or a changed library tries again at once.
+const REFERENCE_RETRY_MS = 3_600_000;
+const referenceRetryAt = new Map<string, number>();
+
+/**
+ * The reference EPUB of a matched book: the stored map, else the user's own library (LIBRARY_OPDS_URL),
+ * stored redacted for the next poll. null when there is none; the percentage is the answer then.
+ */
+async function referenceFor(m: Match, http: HttpTransport, ctx: ConnectorContext): Promise<TextEpub | null> {
+  const stored = loadEpubMap(ctx, 'kindle', m.externalId);
+  // A map stored before the byte table existed still works (by the share of characters) and is rebuilt when the library can.
+  if (stored?.has(BODY_BYTES_ENTRY) || !ctx.document) return stored;
+  const key = `${ctx.userId}:${m.externalId}`;
+  if ((referenceRetryAt.get(key) ?? 0) > Date.now()) return stored;
+  const want = extractTitleAuthor(documentMeta(ctx.db, ctx.userId, ctx.document));
+  if (!want) return stored;
+  const found = await libraryReferenceEpub(http, want.title, want.author);
+  if (!found || found === 'later') {
+    if (referenceRetryAt.size > 1000) referenceRetryAt.clear();
+    referenceRetryAt.set(key, Date.now() + (found === 'later' ? 300_000 : REFERENCE_RETRY_MS));
+    return stored;
+  }
+  const map = redactEpub(found);
+  saveEpubMap(ctx, 'kindle', m.externalId, map);
+  return map;
+}
+
+/**
+ * The size of the position space (the "ruler"): the PalmDOC text length of the converted book, in bytes
+ * (the device API's positions are byte offsets into that text). It has no other
+ * source: a ruler made from a reference EPUB's characters would be the wrong unit. Known-undownloadable
+ * books (delivery refused or unparseable, logged on the FIRST failure) and books in back-off are skipped
+ * quietly instead of being downloaded again just to fail. Null: nothing to size it with.
+ */
+async function sizeOf(
+  http: HttpTransport, device: FionaDevice, type: FionaContentType, asin: string, m: Match
+): Promise<number | null> {
+  const hasUsableRuler =
+    (m.externalEdition != null && Number(m.externalEdition) > 0) || rulerCache.has(asin);
+  if (!hasUsableRuler && (rulerFailures.has(asin) || rulerBackedOff(asin))) return null;
+  // The first failure throws (and is logged by the caller); the next polls skip quietly.
+  return rulerFor(http, device, type, asin, m.externalEdition);
+}
+
+/** Hub notes (connector_matches.push_note) about how a pulled Kindle position was mapped; only these are ever cleared. */
+export const KINDLE_NOTE_APPROX =
+  'Position approximate: the Kindle position is converted with a byte model and can be off by a few thousand characters.';
+const KINDLE_NOTE_MISMATCH: Partial<Record<Unresolved, string>> = {
+  'ruler-mismatch': 'Edition does not match: your EPUB is not the same edition as the Kindle book, so only the percentage is used.',
+  'unreadable-reference': 'Edition does not match: your EPUB could not be read, so only the percentage is used.',
+  'no-place': 'Edition does not match: the Kindle position has no place in your EPUB, so only the percentage is used.',
+};
+const OWN_NOTES = new Set([KINDLE_NOTE_APPROX, ...Object.values(KINDLE_NOTE_MISMATCH)]);
+
+/** Set the note when it changes; clear it when it is one of ours and no longer applies. No reference EPUB: no statement. */
+function noteResolution(ctx: ConnectorContext, r: Resolution): void {
+  if (!ctx.document) return;
+  const document = ctx.document;
+  const want = r.ok ? KINDLE_NOTE_APPROX : (KINDLE_NOTE_MISMATCH[r.reason] ?? null);
+  if (!r.ok && r.reason === 'no-reference') return;
+  const row = ctx.db.prepare('SELECT push_note FROM connector_matches WHERE user_id = ? AND connector_id = ? AND document = ?')
+    .get(ctx.userId, 'kindle', document) as { push_note: string | null } | undefined;
+  if (!row) return;
+  const have = row.push_note;
+  if (have === want) return;
+  if (want == null && !(have && OWN_NOTES.has(have))) return;
+  setMatchNote(ctx.db, ctx.userId, 'kindle', document, want);
+}
+
 /**
  * Fan-in: pull the Kindle furthest-read position for a matched book and emit it
  * as a canonical percentage change. Percentage-only by nature (a byte offset can
@@ -351,7 +438,8 @@ async function pullProgress(
   cred: Credential,
   m: Match,
   http: HttpTransport,
-  sinceMs: number
+  sinceMs: number,
+  ctx?: ConnectorContext
 ): Promise<InboundChange | null> {
   const c = parseCred(cred);
   if (!c) throw new ConnectorOperationError('kindle: bad credential', false, true);
@@ -384,17 +472,15 @@ async function pullProgress(
   // short-circuit here when they're provably older than our progress.
   if (dated && sinceMs && parsedMs <= sinceMs) return null;
 
-  // Known-undownloadable book (delivery refused/unparseable — logged on the
-  // FIRST failure): skip quietly instead of re-downloading just to fail again.
-  const hasUsableRuler =
-    (m.externalEdition != null && Number(m.externalEdition) > 0) || rulerCache.has(asin);
-  if (!hasUsableRuler && rulerFailures.has(asin)) return null;
+  // The reference EPUB, if one is at hand (stored, else from the user's library).
+  const reference = ctx ? await referenceFor(m, http, ctx).catch(() => null) : null;
 
-  const total = await rulerFor(http, device, type, asin, m.externalEdition);
+  const total = await sizeOf(http, device, type, asin, m);
+  if (total == null) return null; // nothing to size the position space with: skip quietly
   // GATE (position spaces): pos indexes the reporter's converted format. Our ruler
   // is the MOBI7 conversion for our Android identity; a physical Kindle reading a
   // KF8 delivery reports larger offsets that must NOT be force-fit (they clamp to
-  // a corrupt ~100%). Refuse loudly instead; the design doc lists the KF8 fix.
+  // a corrupt ~100%). Refuse loudly instead; a KF8 fix is still open.
   if (lastRead.pos > total * 1.02) {
     throw new ConnectorOperationError(
       `kindle: position ${lastRead.pos} exceeds the MOBI7 text length ${total} ` +
@@ -404,6 +490,20 @@ async function pullProgress(
     );
   }
   const pct = Math.max(0, Math.min(1, lastRead.pos / total));
+  // With a reference EPUB the position can be exact (a KOSync XPath); without one, or when the
+  // ruler does not fit the reference's text, the percentage above stays the answer.
+  const exact = resolveKindlePosition(reference, { pos: lastRead.pos, ruler: total });
+  if (ctx) noteResolution(ctx, exact);
+  if (exact?.ok) {
+    return {
+      externalId: m.externalId,
+      percentage: exact.fraction,
+      progress: exact.progress,
+      finished: exact.fraction >= 0.999,
+      updatedAtMs: dated ? parsedMs : Date.now(),
+      furthestReadOnly: true,
+    };
+  }
   return {
     externalId: m.externalId,
     percentage: pct,

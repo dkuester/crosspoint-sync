@@ -1,9 +1,13 @@
 import crypto from 'node:crypto';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DOC, makeTestApp, registerUser } from './helpers.js';
 import { resetEncryptionKeyCache } from '../src/crypto/secrets.js';
 import { kindleConnector, parseExternalId } from '../src/connectors/kindle.js';
 import { ConnectorOperationError } from '../src/connectors/types.js';
+import { clearBookFusionEpubCache, redactEpub, saveEpubMap, type TextEpub } from '../src/connectors/bookfusion-epub.js';
+import { saveMatch } from '../src/connectors/store.js';
+import { resetLibraryState } from '../src/models/library.js';
+import { bookOf } from './epub-fixture.js';
 import type { HttpTransport } from '../src/connectors/types.js';
 
 function testCred(library?: { asin: string; title: string; author?: string; type?: string }[]) {
@@ -200,6 +204,140 @@ describe('kindle connector', () => {
     expect(change?.externalId).toBe('PDOC:B0PULL0001');
     // Cached ruler: no content download needed.
     expect(fake.calls.some((u) => u.includes('FSDownloadContent'))).toBe(false);
+  });
+
+  const lastReadAt = (pos: number) =>
+    `<book><last_read annotation_time_utc="2999-01-01T00:00:00Z" pos="${pos}" source_device="Kindle for Android Phone" method="FRL" version="0"/></book>`;
+
+  async function setupDb() {
+    const t = makeTestApp();
+    await registerUser(t.app);
+    return t;
+  }
+
+  // A one-chapter reference EPUB of `length` characters, as the hub stores it (redacted).
+  function referenceMap(length: number): TextEpub {
+    const book: TextEpub = new Map();
+    book.set('META-INF/container.xml', Buffer.from('<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>'));
+    book.set('c.opf', Buffer.from('<package xmlns="http://www.idpf.org/2007/opf"><manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/></spine></package>'));
+    book.set('a.xhtml', Buffer.from(`<html xmlns="http://www.w3.org/1999/xhtml"><body><p>${'word '.repeat(length / 5)}</p></body></html>`));
+    return redactEpub(book);
+  }
+
+  it('returns an exact position when a reference EPUB is stored and the ruler fits it', async () => {
+    const { app, db } = makeTestApp();
+    await registerUser(app);
+    const m = { externalId: 'EBOK:B0EXACT001', externalEdition: '10030', confidence: 1 };
+    saveMatch(db, 1, 'kindle', DOC, m, 'manual');
+    saveEpubMap({ db, userId: 1 }, 'kindle', m.externalId, referenceMap(10000));
+    const fake = fionaFake({ rulerLength: 10030, lastReadXml: lastReadAt(5015) });
+    const change = await kindleConnector.pullProgress!(testCred(), m, fake.transport, 0, { db, userId: 1 });
+    expect(change?.percentage).toBeCloseTo(0.5, 2);
+    expect(change?.progress).toMatch(/^\/body\/DocFragment\[1\]\/body\/p/);
+  });
+
+  it('keeps the percentage when the stored reference does not fit the ruler', async () => {
+    const { app, db } = makeTestApp();
+    await registerUser(app);
+    const m = { externalId: 'EBOK:B0OTHER0001', externalEdition: '40000', confidence: 1 };
+    saveMatch(db, 1, 'kindle', DOC, m, 'manual');
+    saveEpubMap({ db, userId: 1 }, 'kindle', m.externalId, referenceMap(10000));
+    const fake = fionaFake({ rulerLength: 40000, lastReadXml: lastReadAt(20000) });
+    const change = await kindleConnector.pullProgress!(testCred(), m, fake.transport, 0, { db, userId: 1 });
+    expect(change?.percentage).toBeCloseTo(0.5, 5);
+    expect(change?.progress).toBeUndefined();
+  });
+
+  describe('reference EPUB from the user\'s own library', () => {
+    const libEntry = '<entry><title>Lib Book</title><id>urn:uuid:9</id><author><name>Lib Author</name></author>' +
+      '<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/opds/download/9/epub"/></entry>';
+    const atom = (body: string) => new Response(`<feed xmlns="http://www.w3.org/2005/Atom">${body}</feed>`, { headers: { 'content-type': 'application/atom+xml' } });
+
+    function withLibrary(fiona: { transport: HttpTransport }, downloadStatus = 200) {
+      const libraryCalls: string[] = [];
+      const transport: HttpTransport = async (url, init) => {
+        if (!url.startsWith('https://lib.test')) return fiona.transport(url, init);
+        libraryCalls.push(url);
+        if (url === 'https://lib.test/opds') return atom('<link type="application/atom+xml" rel="search" href="/opds/search/{searchTerms}"/>');
+        if (url.startsWith('https://lib.test/opds/search/')) return atom(libEntry);
+        if (url.endsWith('/epub')) return downloadStatus === 200 ? new Response(new Uint8Array(bookOf(10000))) : new Response('', { status: downloadStatus });
+        return new Response('', { status: 404 });
+      };
+      return { transport, libraryCalls };
+    }
+
+    afterEach(() => vi.unstubAllEnvs());
+
+    async function setup(asin: string) {
+      vi.stubEnv('LIBRARY_OPDS_URL', 'https://lib.test/opds');
+      resetLibraryState();
+      clearBookFusionEpubCache();
+      const { app, db } = makeTestApp();
+      await registerUser(app);
+      db.prepare('INSERT INTO documents (user_id, document, title, author, updated_at) VALUES (1, ?, ?, ?, 0)').run(DOC, 'Lib Book', 'Lib Author');
+      const m = { externalId: `EBOK:${asin}`, externalEdition: '10030', confidence: 1 };
+      saveMatch(db, 1, 'kindle', DOC, m, 'manual');
+      return { db, m, ctx: { db, userId: 1, document: DOC } };
+    }
+
+    it('fetches it once, keeps it redacted, and answers exactly from then on', async () => {
+      const { db, m, ctx } = await setup('B0LIBREF01');
+      const fiona = fionaFake({ rulerLength: 10030, lastReadXml: lastReadAt(5015) });
+      const lib = withLibrary(fiona);
+      const first = await kindleConnector.pullProgress!(testCred(), m, lib.transport, 0, ctx);
+      expect(first?.progress).toMatch(/^\/body\/DocFragment\[1\]\/body\/p/);
+      expect(first?.percentage).toBeCloseTo(0.5, 2);
+      expect((db.prepare("SELECT count(*) AS n FROM epub_maps WHERE connector_id = 'kindle'").get() as { n: number }).n).toBe(1);
+      const asked = lib.libraryCalls.length;
+      const second = await kindleConnector.pullProgress!(testCred(), m, lib.transport, 0, ctx);
+      expect(second?.progress).toBe(first?.progress);
+      expect(lib.libraryCalls.length).toBe(asked); // the stored map, not the library
+    });
+
+    it('falls back to the percentage, and does not ask the library again at once, when it cannot be had', async () => {
+      const { m, ctx } = await setup('B0LIBFAIL1');
+      const fiona = fionaFake({ rulerLength: 10030, lastReadXml: lastReadAt(5015) });
+      const lib = withLibrary(fiona, 503);
+      const first = await kindleConnector.pullProgress!(testCred(), m, lib.transport, 0, ctx);
+      expect(first?.progress).toBeUndefined();
+      expect(first?.percentage).toBeCloseTo(5015 / 10030, 5);
+      const asked = lib.libraryCalls.length;
+      await kindleConnector.pullProgress!(testCred(), m, lib.transport, 0, ctx);
+      expect(lib.libraryCalls.length).toBe(asked);
+    });
+  });
+
+  describe('when the converted book cannot be downloaded', () => {
+    const m = (asin: string) => ({ externalId: `EBOK:${asin}`, confidence: 1 });
+    const downloads = (calls: string[]) => calls.filter((u) => u.includes('FSDownloadContent')).length;
+
+    it('does not ask for the file again at every poll after a server error', async () => {
+      const fake = fionaFake({ contentStatus: 500, lastReadXml: lastReadAt(5000) });
+      const match = m('B0BACKOFF01');
+      await expect(kindleConnector.pullProgress!(testCred(), match, fake.transport, 0)).rejects.toBeDefined();
+      expect(downloads(fake.calls)).toBe(1);
+      // Within the back-off: skipped quietly, no second download.
+      expect(await kindleConnector.pullProgress!(testCred(), match, fake.transport, 0)).toBeNull();
+      expect(downloads(fake.calls)).toBe(1);
+    });
+
+    it('does not make a ruler out of the reference EPUB: its characters are not the position unit', async () => {
+      const { app, db } = await setupDb();
+      const match = m('B0FROMREF01');
+      saveMatch(db, 1, 'kindle', DOC, match, 'manual');
+      saveEpubMap({ db, userId: 1 }, 'kindle', match.externalId, referenceMap(10000));
+      const fake = fionaFake({ contentStatus: 500, lastReadXml: lastReadAt(5200) });
+      await expect(kindleConnector.pullProgress!(testCred(), match, fake.transport, 0, { db, userId: 1 })).rejects.toBeDefined();
+      // Within the back-off: skipped quietly, and still no percentage invented from the reference.
+      expect(await kindleConnector.pullProgress!(testCred(), match, fake.transport, 0, { db, userId: 1 })).toBeNull();
+      void app;
+    });
+
+    it('still fails loudly without a reference, as before', async () => {
+      const fake = fionaFake({ contentStatus: 403, lastReadXml: lastReadAt(5000) });
+      const first = await kindleConnector.pullProgress!(testCred(), m('B0NOREF0001'), fake.transport, 0).catch((e) => e);
+      expect(first).toBeInstanceOf(Error);
+    });
   });
 
   it('downloads the converted book to size the position space when no ruler is cached', async () => {

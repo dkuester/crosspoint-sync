@@ -176,9 +176,18 @@ describe('last_read', () => {
     expect(parseLastReadXml(LAST_READ_XML)).toEqual({
       found: true,
       pos: 73889,
+      furthestPos: 73889,
       method: 'FRL',
       annotationTimeUtc: '2026-09-01T12:34:56Z',
       sourceDevice: 'Kindle for Android Phone',
+    });
+  });
+
+  it('takes the current position from most_recent_read and keeps the furthest one apart', () => {
+    const xml = '<book><last_read pos="130" method="FRL" annotation_time_utc="1796312875000" source_device="A"/>' +
+      '<most_recent_read pos="127" method="MRPR" annotation_time_utc="1796312880000" source_device="B"/></book>';
+    expect(parseLastReadXml(xml)).toEqual({
+      found: true, pos: 127, furthestPos: 130, method: 'MRPR', annotationTimeUtc: '1796312880000', sourceDevice: 'B',
     });
   });
 
@@ -186,7 +195,14 @@ describe('last_read', () => {
     expect(parseLastReadXml('<book/>').found).toBe(false);
   });
 
-  it('extracts the sidecar GUID from the first 32 bytes', () => {
+  it('takes the GUID from the JSON sidecar, never from its first bytes', () => {
+    const body = JSON.stringify({ md5: '78ce1258747125e8a2fc59031a540f51', payload: { type: 'PDOC', guid: 'CR!ABCDEFGHIJKLMNOPQRSTUVWXYZ12:0A1B2C3D', records: [] } });
+    expect(extractSidecarGuid(Buffer.from(body))).toBe('CR!ABCDEFGHIJKLMNOPQRSTUVWXYZ12:0A1B2C3D');
+    expect(extractSidecarGuid(Buffer.from('{"payload":{"records":[]}}'))).toBeNull();
+    expect(extractSidecarGuid(Buffer.from('{not json, but long enough to pass 32 bytes'))).toBeNull();
+  });
+
+  it('extracts the legacy binary sidecar GUID from the first 32 bytes', () => {
     const guid = 'ABCDEF0123456789';
     const buf = Buffer.concat([
       Buffer.from(guid, 'ascii'),

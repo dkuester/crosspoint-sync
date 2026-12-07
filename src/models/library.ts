@@ -3,6 +3,8 @@ import { DOMParser, type Element } from '@xmldom/xmldom';
 import type { DB } from '../db/db.js';
 import type { HttpTransport } from '../connectors/types.js';
 import { coreTitle, normalizeAuthor, normalizeText } from '../connectors/matching.js';
+import { cachedEpub, type TextEpub } from '../connectors/bookfusion-epub.js';
+import { ConnectorOperationError } from '../connectors/types.js';
 import { nowSeconds } from './sync.js';
 
 /**
@@ -35,6 +37,8 @@ export interface LibraryBook {
   release_year: number | null;
   /** The library's own cover link (absolute; may need the login). */
   cover: string | null;
+  /** The EPUB download link, when the entry offers one (absolute; may need the login). Left out when it has none. */
+  epub?: string;
 }
 
 /** A found book is kept until the library is asked again after this long; a miss for a day. */
@@ -45,6 +49,8 @@ const DOWN_COOLDOWN = 300;
 const MAX_COVER_BYTES = 5 * 1024 * 1024;
 const OPDS_IMAGE = 'http://opds-spec.org/image';
 const OPDS_THUMBNAIL = 'http://opds-spec.org/image/thumbnail';
+const OPDS_ACQUISITION = 'http://opds-spec.org/acquisition';
+const EPUB_TYPE = 'application/epub+zip';
 
 export function libraryConfig(env: NodeJS.ProcessEnv = process.env): LibraryConfig | null {
   const url = env.LIBRARY_OPDS_URL?.trim();
@@ -150,6 +156,8 @@ export function parseEntry(entry: Element, base: string): LibraryBook | null {
   const links = children(entry, 'link');
   const image = links.find((l) => l.getAttribute('rel') === OPDS_IMAGE) ?? links.find((l) => l.getAttribute('rel') === OPDS_THUMBNAIL);
   const href = image?.getAttribute('href');
+  // Acquisition links come as `.../acquisition`, `.../acquisition/open-access` and the like.
+  const epubHref = links.find((l) => (l.getAttribute('rel') ?? '').startsWith(OPDS_ACQUISITION) && (l.getAttribute('type') ?? '').split(';')[0].trim() === EPUB_TYPE)?.getAttribute('href');
   return {
     id: text(children(entry, 'id')[0]) || title,
     title,
@@ -161,6 +169,7 @@ export function parseEntry(entry: Element, base: string): LibraryBook | null {
     // Calibre-Web prints an unknown publication date as year 0101.
     release_year: year && Number(year) > 1000 ? Number(year) : null,
     cover: href ? new URL(href, base).href : null,
+    ...(epubHref ? { epub: new URL(epubHref, base).href } : {}),
   };
 }
 
@@ -248,6 +257,52 @@ export async function libraryBook(
      ON CONFLICT(key) DO UPDATE SET data = excluded.data, checked_at = excluded.checked_at`
   ).run(key, found ? JSON.stringify(found) : null, nowSeconds());
   return found;
+}
+
+/**
+ * The user's own EPUB of a book from the library, as its text entries, or null when the library has no
+ * EPUB of it, or 'later' when it can't be had right now. It is the reference that turns a Kindle position
+ * into an exact one. The entry is looked up fresh (the answer cached for covers does not carry the EPUB
+ * link). Only a download on the catalog's own address is made, without following redirects, and the login
+ * goes nowhere else.
+ */
+export async function libraryReferenceEpub(
+  http: HttpTransport,
+  title: string,
+  author: string,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<TextEpub | null | 'later'> {
+  const cfg = libraryConfig(env);
+  if (!cfg || !title.trim()) return null;
+  if ((downUntil.get(cfg.url) ?? 0) > nowSeconds()) return 'later';
+  let link: string | null = null;
+  try {
+    for (const q of new Set([title.trim(), coreTitle(title)].filter(Boolean))) {
+      const found = (await search(http, cfg, q)).find((b) => sameBook(title, author, b));
+      if (found) {
+        link = found.epub ?? null;
+        break;
+      }
+    }
+  } catch {
+    downUntil.set(cfg.url, nowSeconds() + DOWN_COOLDOWN);
+    templates.delete(cfg.url);
+    return 'later';
+  }
+  downUntil.delete(cfg.url);
+  if (!link || !sameOrigin(link, cfg)) return null;
+  try {
+    return await cachedEpub(['library-reference', catalogId(cfg), link], async (signal) => {
+      const res = await http(link!, { method: 'GET', headers: headers(cfg, link!, EPUB_TYPE), redirect: 'error', signal });
+      if (res.status !== 200) {
+        await res.body?.cancel().catch(() => {});
+        throw new ConnectorOperationError(`library EPUB download failed (${res.status})`, res.status === 429 || res.status >= 500);
+      }
+      return res;
+    });
+  } catch {
+    return 'later';
+  }
 }
 
 /** Where a stored library cover is served, relative to the server's address. */

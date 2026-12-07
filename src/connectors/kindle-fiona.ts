@@ -272,8 +272,22 @@ export async function fetchEbokLibrary(http: HttpTransport, device: FionaDevice)
   return parseSyncMetadataXml(await fetchSyncMetadata(http, device));
 }
 
-/** The sidecar's GUID is its first 32 bytes, ASCII, NUL-padded. */
+/**
+ * The book's GUID from a sidecar body. Today's answer is JSON, `{"payload":{"guid":"CR!...:XXXXXXXX",...}}`
+ * (seen 2026-12-03); an older, binary form carried it as the first 32 bytes, ASCII, NUL-padded. Taking the
+ * first 32 bytes of the JSON gives text such as `{"md5":"78ce...`, which Amazon accepts on a write with
+ * HTTP 200 and drops: that was the reason none of the first writes was stored.
+ */
 export function extractSidecarGuid(buf: Buffer): string | null {
+  if (buf[0] === 0x7b /* '{' */) {
+    try {
+      const guid = (JSON.parse(buf.toString('utf8')) as { payload?: { guid?: unknown }; guid?: unknown });
+      const g = guid.payload?.guid ?? guid.guid;
+      return typeof g === 'string' && g.trim() ? g.trim() : null;
+    } catch {
+      return null;
+    }
+  }
   if (buf.length < 32) return null;
   const guid = buf.subarray(0, 32).toString('ascii').replace(/\0.*$/s, '').trim();
   return guid || null;
@@ -299,8 +313,14 @@ export async function fetchSidecarGuidFor(
 
 export interface LastRead {
   found: boolean;
-  /** Byte offset into the decompressed converted text (format-specific space). */
+  /**
+   * Where the reader is now: the answer's `most_recent_read` (method MRPR) when it has one, else its `last_read`.
+   * Not the furthest position: that one (`furthestPos`) never moves back, so it cannot follow a reader who
+   * goes back and cannot confirm a write that does.
+   */
   pos: number | null;
+  /** The furthest-read position (`last_read`, method FRL), when the answer has it. */
+  furthestPos?: number | null;
   /** 'FRL' (furthest read location) on current firmware. */
   method: string | null;
   /** Raw annotation_time_utc attribute, when present. */
@@ -311,14 +331,20 @@ export interface LastRead {
 
 export function parseLastReadXml(xmlText: string): LastRead {
   const doc = new DOMParser().parseFromString(xmlText, 'text/xml');
-  const node = doc.getElementsByTagName('last_read')[0];
+  const furthest = doc.getElementsByTagName('last_read')[0];
+  const recent = doc.getElementsByTagName('most_recent_read')[0];
+  const node = recent ?? furthest;
   if (!node) return { found: false, pos: null, method: null, annotationTimeUtc: null, sourceDevice: null };
+  const num = (n: { getAttribute(name: string): string | null } | undefined): number | null => {
+    const raw = n?.getAttribute('pos');
+    const v = raw != null && raw !== '' ? Number(raw) : NaN;
+    return Number.isFinite(v) && v >= 0 ? v : null;
+  };
   const attr = (name: string): string | null => node.getAttribute(name);
-  const rawPos = attr('pos');
-  const pos = rawPos != null && rawPos !== '' ? Number(rawPos) : NaN;
   return {
     found: true,
-    pos: Number.isFinite(pos) && pos >= 0 ? pos : null,
+    pos: num(node),
+    furthestPos: num(furthest),
     method: attr('method'),
     annotationTimeUtc: attr('annotation_time_utc'),
     sourceDevice: attr('source_device'),

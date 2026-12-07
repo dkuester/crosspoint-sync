@@ -158,12 +158,31 @@ const MAP_UNUSED_DAYS = 30;
 
 /**
  * The book's structure without its content: chapter text becomes same-length filler
- * (astral characters stay astral, so UTF-16 and codepoint counts both survive),
+ * (astral characters stay astral, so UTF-16 and codepoint counts both survive; XML
+ * whitespace stays as it is, so whitespace-collapsed counts survive too),
  * comments and PIs are emptied, and only id attributes remain. Every position
  * lookup here depends only on tags, ids, and text lengths, so it resolves the same.
  */
+/** The redacted map's extra entry: UTF-8 byte length of each document's `<body>` content, by path. */
+export const BODY_BYTES_ENTRY = 'crosspoint/body-bytes.json';
+
+/**
+ * The size, in UTF-8 bytes, of each (X)HTML document's body as the file has it. Redaction replaces text by
+ * same-length filler, which loses the byte width of non-ASCII characters, so the sizes are taken from the real book.
+ */
+export function bodyBytesTable(book: TextEpub): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [path, data] of book) {
+    if (!data || PACKAGE_ENTRY.test(path) || !/\.x?html?$/i.test(path)) continue;
+    const body = /<body[^>]*>([\s\S]*)<\/body>/i.exec(data.toString('utf8'))?.[1];
+    out[path] = Buffer.byteLength(body ?? data.toString('utf8'));
+  }
+  return out;
+}
+
 export function redactEpub(book: TextEpub): TextEpub {
   const out: TextEpub = new Map();
+  out.set(BODY_BYTES_ENTRY, Buffer.from(JSON.stringify(bodyBytesTable(book))));
   for (const [path, data] of book) {
     if (!data || PACKAGE_ENTRY.test(path)) { out.set(path, data); continue; }
     if (!/\.(?:x?html?|xml)$/i.test(path)) continue; // e.g. the NCX: never read
@@ -172,7 +191,7 @@ export function redactEpub(book: TextEpub): TextEpub {
     for (let node: Node | null = root; node;) {
       if (text(node)) {
         (node as Node & { data: string }).data = node.nodeValue =
-          Array.from(node.nodeValue ?? '', ch => ch.length > 1 ? '\u{10000}' : 'x').join('');
+          Array.from(node.nodeValue ?? '', ch => /[\t\n\f\r ]/.test(ch) ? ch : ch.length > 1 ? '\u{10000}' : 'x').join('');
       } else if (node.nodeType === 7 || node.nodeType === 8) {
         (node as Node & { data: string }).data = node.nodeValue = '';
       } else if (node.nodeType === 1) {
