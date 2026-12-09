@@ -5,6 +5,8 @@ import {
   fetchLastRead,
   fetchSyncMetadata,
   FionaError,
+  NoGuidError,
+  pushLastRead,
   type EbokEntry,
   type FionaContentType,
   type FionaDevice,
@@ -13,7 +15,7 @@ import { MobiError, palmDocTextLength } from './kindle-mobi.js';
 import { BODY_BYTES_ENTRY, loadEpubMap, redactEpub, saveEpubMap, type TextEpub } from './bookfusion-epub.js';
 import { libraryReferenceEpub } from '../models/library.js';
 import { documentMeta, setMatchNote } from './store.js';
-import { resolveKindlePosition, type Resolution, type Unresolved } from './kindle-resolve.js';
+import { positionFromProgress, resolveKindlePosition, type Resolution, type Unresolved } from './kindle-resolve.js';
 import { ConnectorOperationError } from './types.js';
 import type {
   Connector,
@@ -55,6 +57,8 @@ interface KindleCred extends Credential {
   device_serial: string;
   device_name?: string;
   library?: KindleLibraryBook[];
+  /** The software version the device was registered with; the delivery check compares it. */
+  software_rev?: string;
 }
 
 function parseCred(cred: Credential): KindleCred | null {
@@ -79,6 +83,7 @@ function parseCred(cred: Credential): KindleCred | null {
     private_key: c.private_key,
     device_serial: c.device_serial,
     device_name: typeof c.device_name === 'string' ? c.device_name : undefined,
+    software_rev: typeof c.software_rev === 'string' && /^\d{1,12}$/.test(c.software_rev) ? c.software_rev : undefined,
     library,
   };
 }
@@ -89,6 +94,7 @@ function deviceOf(c: KindleCred): FionaDevice {
     privateKey: c.private_key,
     deviceSerial: c.device_serial,
     deviceName: c.device_name ?? 'CrossPoint Sync',
+    softwareRev: c.software_rev,
   };
 }
 
@@ -109,13 +115,17 @@ export function parseExternalId(externalId: string): { type: FionaContentType; a
 // (e.g. after a KINDLE_SOFTWARE_REV change or re-registration).
 const rulerCache = new Map<string, number>();
 const RULER_CACHE_MAX = 500;
+// Failures and back-off are keyed by device identity too: a download can be refused for reasons
+// specific to the asking device (e.g. its registered software_rev), so one device's 403 must not
+// block a different device, or a fresh re-link, from trying the same book.
 const rulerFailures = new Map<string, string>();
+const rulerFailureKey = (device: FionaDevice, asin: string) => `${device.deviceSerial}|${device.softwareRev ?? ''}|${asin}`;
 // A download that failed for a transient-looking reason (429, 5xx) is not repeated at every poll:
 // Amazon answered HTTP 500 to the device-code credential every time, which would otherwise mean a
 // whole-book request every five minutes. In-memory, so a restart tries again.
 const RULER_BACKOFF_MS = 3_600_000;
 const rulerBackoffUntil = new Map<string, number>();
-const rulerBackedOff = (asin: string) => (rulerBackoffUntil.get(asin) ?? 0) > Date.now();
+const rulerBackedOff = (device: FionaDevice, asin: string) => (rulerBackoffUntil.get(rulerFailureKey(device, asin)) ?? 0) > Date.now();
 
 class RulerUnavailableError extends Error {
   constructor(message: string) {
@@ -140,9 +150,9 @@ async function rulerFor(
     rulerCache.set(asin, hit);
     return hit;
   }
-  const priorFailure = rulerFailures.get(asin);
+  const priorFailure = rulerFailures.get(rulerFailureKey(device, asin));
   if (priorFailure) throw new RulerUnavailableError(priorFailure);
-  if (rulerBackedOff(asin)) throw new RulerUnavailableError(`kindle: the converted book (${asin}) failed to download a moment ago; not asking again yet`);
+  if (rulerBackedOff(device, asin)) throw new RulerUnavailableError(`kindle: the converted book (${asin}) failed to download a moment ago; not asking again yet`);
 
   let content: Buffer;
   try {
@@ -150,12 +160,12 @@ async function rulerFor(
   } catch (err) {
     if (err instanceof FionaError && (err.status === 403 || err.status === 404)) {
       const msg = `kindle: cannot download the converted book (${asin}): ${err.message}`;
-      rulerFailures.set(asin, msg);
+      rulerFailures.set(rulerFailureKey(device, asin), msg);
       throw new RulerUnavailableError(msg);
     }
     if (err instanceof FionaError && (err.status === 429 || (err.status != null && err.status >= 500))) {
       if (rulerBackoffUntil.size > 1000) rulerBackoffUntil.clear();
-      rulerBackoffUntil.set(asin, Date.now() + RULER_BACKOFF_MS);
+      rulerBackoffUntil.set(rulerFailureKey(device, asin), Date.now() + RULER_BACKOFF_MS);
     }
     throw err; // transient (network, 429, 5xx) — retried after the back-off
   }
@@ -164,7 +174,7 @@ async function rulerFor(
     length = palmDocTextLength(content);
   } catch (err) {
     const msg = `kindle: cannot read the converted book's position space (${asin}: ${err instanceof MobiError ? err.message : 'unparseable content'})`;
-    rulerFailures.set(asin, msg);
+    rulerFailures.set(rulerFailureKey(device, asin), msg);
     throw new RulerUnavailableError(msg);
   }
   if (rulerCache.size >= RULER_CACHE_MAX) {
@@ -398,7 +408,7 @@ async function sizeOf(
 ): Promise<number | null> {
   const hasUsableRuler =
     (m.externalEdition != null && Number(m.externalEdition) > 0) || rulerCache.has(asin);
-  if (!hasUsableRuler && (rulerFailures.has(asin) || rulerBackedOff(asin))) return null;
+  if (!hasUsableRuler && (rulerFailures.has(rulerFailureKey(device, asin)) || rulerBackedOff(device, asin))) return null;
   // The first failure throws (and is logged by the caller); the next polls skip quietly.
   return rulerFor(http, device, type, asin, m.externalEdition);
 }
@@ -513,16 +523,62 @@ async function pullProgress(
   };
 }
 
-/** Read-only connector: fan-out never queues here (capabilities.write is false). */
-async function push(): Promise<PushResult> {
-  return { ok: true };
+/**
+ * Writing back to Amazon is OFF unless KINDLE_WRITE is "true": it changes the owner's real reading position and
+ * can only be undone by writing another one. Fan-out queues for this connector only while it is on.
+ */
+const writeEnabled = (env: NodeJS.ProcessEnv = process.env) => env.KINDLE_WRITE === 'true' || env.KINDLE_WRITE === '1';
+
+/** Positions within this share of the book count as already there (the hub's own echo margin). */
+const WRITE_EPSILON = 0.002;
+
+/**
+ * Fan-out: write a KOSync progress as the Kindle's most recent read position. Needs the exact progress XPath, a
+ * reference EPUB and a book Amazon has a guid for; anything else is reported, never guessed. Verified by reading
+ * the position back.
+ */
+async function push(cred: Credential, m: Match, ev: OutboundEvent, http: HttpTransport, ctx?: ConnectorContext): Promise<PushResult> {
+  if (!writeEnabled()) return { ok: false, retryable: false, error: 'kindle: writing back is switched off (KINDLE_WRITE)' };
+  if (ev.kind !== 'progress' || !ev.progress) return { ok: true, note: 'no exact position to write' };
+  const c = parseCred(cred);
+  if (!c) return { ok: false, retryable: false, error: 'kindle: bad credential', needsReauth: true };
+  if (!ctx) return { ok: false, retryable: false, error: 'kindle: no context to find the reference EPUB' };
+  const device = deviceOf(c);
+  const { type, asin } = parseExternalId(m.externalId);
+  try {
+    const reference = await referenceFor(m, http, ctx).catch(() => null);
+    if (!reference) return { ok: true, note: 'no reference EPUB: nothing written' };
+    const ruler = await sizeOf(http, device, type, asin, m);
+    if (ruler == null) return { ok: true, note: 'no ruler: nothing written' };
+    const target = positionFromProgress(reference, ev.progress, ruler);
+    if (!target) return { ok: true, note: 'the position is not in the reference EPUB: nothing written' };
+    // Already there (or just written by us): do nothing, so a pulled position does not bounce back.
+    const current = await fetchLastRead(http, device, asin, type);
+    if (current?.pos != null && Math.abs(current.pos - target.position) <= Math.max(2, WRITE_EPSILON * ruler)) {
+      return { ok: true, note: 'already there' };
+    }
+    // A newer position on the Kindle side wins.
+    const theirs = current?.annotationTimeUtc ? Date.parse(current.annotationTimeUtc) : NaN;
+    if (Number.isFinite(theirs) && theirs > ev.timestamp * 1000) return { ok: true, note: 'the Kindle has a newer position' };
+    await pushLastRead(http, device, asin, type, target.position);
+    return { ok: true };
+  } catch (err) {
+    if (err instanceof NoGuidError) return { ok: false, retryable: false, error: err.message };
+    if (err instanceof FionaError) {
+      if (err.status === 401 || err.status === 403) return { ok: false, retryable: false, error: 'kindle: device credential rejected (deregistered?)', needsReauth: true };
+      if (err.status === 429 || (err.status != null && err.status >= 500)) return { ok: false, retryable: true, error: `kindle: Amazon unavailable (${err.status})` };
+      return { ok: false, retryable: false, error: err.message };
+    }
+    throw err;
+  }
 }
 
 export const kindleConnector: Connector = {
   id: 'kindle',
   displayName: 'Amazon Kindle (Whispersync)',
   tier: 3,
-  capabilities: { read: true, write: false },
+  // `write` is read on each use: the owner switches it on with KINDLE_WRITE=true (see push).
+  capabilities: { read: true, get write() { return writeEnabled(); } },
   carries: ['progress'],
   credentialKind: 'token',
   beta: true,

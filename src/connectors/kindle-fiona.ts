@@ -25,8 +25,8 @@ export const FIONA_HOSTS = {
   cde: 'cde-ta-g7g.amazon.com',
 } as const;
 
-/** The Android-app device identity we register as (same as the reference probes). */
-const DEVICE_TYPE = 'A2CZJZGLK2JJVM'; // Kindle for iPad (legacy iOS) — delivery-unlocked
+/** The device identity we register as: Amazon's device-type id of the Audible iOS app profile. */
+const DEVICE_TYPE = 'A2CZJZGLK2JJVM'; // no source supports the older label "Kindle for iPad"
 const SOFTWARE_VERSION = '1221328936';
 const REGISTRATION_UA = 'Dalvik/2.1.0 (Linux; U; Android 5.0; Nexus 1)';
 const SIGNED_UA = 'Dalvik/1.2.0';
@@ -40,6 +40,8 @@ export interface FionaDevice {
   privateKey: string;
   deviceSerial: string;
   deviceName: string;
+  /** The software version of the registration; Amazon compares it on a download. Default `softwareRevision()`. */
+  softwareRev?: string;
 }
 
 export class FionaError extends Error {
@@ -146,6 +148,83 @@ export async function fionaGet(
     );
   }
   return readBytes(res);
+}
+
+/** Signed POST against a Fiona host with exactly these body bytes; returns the raw answer. Throws FionaError on non-2xx. */
+export async function fionaPost(
+  http: HttpTransport,
+  device: FionaDevice,
+  host: keyof typeof FIONA_HOSTS,
+  requestPath: string,
+  body: string,
+  contentType = 'application/xml'
+): Promise<Buffer> {
+  const res = await http(`https://${FIONA_HOSTS[host]}${requestPath}`, {
+    method: 'POST',
+    // The digest covers the body string sent below, byte for byte.
+    headers: { ...signedHeaders(device, 'POST', requestPath, body), 'Content-Type': contentType },
+    body,
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (res.status < 200 || res.status >= 300) {
+    const text = await res.text();
+    const preview = text.replace(/\s+/g, ' ').trim().slice(0, 300);
+    throw new FionaError(`POST ${requestPath} -> HTTP ${res.status}${preview ? `: ${preview}` : ''}`, res.status);
+  }
+  return readBytes(res);
+}
+
+// --- Writing the reading position -----------------------------------------------
+// Rules from public projects (bunkford/whispersync.koplugin).
+// Every failure mode answers HTTP 200 and stores nothing, so a write is only believed after reading it back.
+
+/** Local time, ISO 8601, with a UTC offset WITHOUT a colon (`+0100`): the form sidecar writes require. */
+export function sidecarStamp(date = new Date(), offsetMinutes = -date.getTimezoneOffset()): string {
+  const local = new Date(date.getTime() + offsetMinutes * 60_000);
+  const sign = offsetMinutes < 0 ? '-' : '+';
+  const abs = Math.abs(offsetMinutes);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${local.toISOString().slice(0, 19)}${sign}${pad(Math.floor(abs / 60))}${pad(abs % 60)}`;
+}
+
+/** The one write body: one line, no prolog, no whitespace between elements; only `<last_read>`, never the furthest-read record. */
+export function lastReadBody(o: { key: string; type: FionaContentType; guid: string; position: number; stamp: string }): string {
+  const position = Math.max(0, Math.floor(o.position));
+  const t = escapeXml(o.stamp);
+  return `<annotations version="1.0" timestamp="${t}"><book key="${escapeXml(o.key)}" type="${o.type}" guid="${escapeXml(o.guid)}">` +
+    `<last_read begin="${position}" pos="${position}" timestamp="${t}"/></book></annotations>`;
+}
+
+/** The book has no guid yet: no Kindle or app has opened it, and Amazon would silently drop a write. */
+export class NoGuidError extends FionaError {
+  constructor(asin: string) {
+    super(`no guid for ${asin}: open the book once on a Kindle (or the Kindle app); Amazon drops writes without one`, null);
+    this.name = 'NoGuidError';
+  }
+}
+
+/**
+ * Write the most recent read position and confirm it by reading it back. The key goes into the body only:
+ * a `key=` in the URL answers 404.
+ */
+export async function pushLastRead(
+  http: HttpTransport,
+  device: FionaDevice,
+  asin: string,
+  type: FionaContentType,
+  position: number,
+  now = new Date()
+): Promise<{ position: number }> {
+  const target = Math.max(0, Math.floor(position));
+  const guid = await fetchSidecarGuidFor(http, device, asin, type);
+  if (!guid) throw new NoGuidError(asin);
+  const body = lastReadBody({ key: asin, type, guid, position: target, stamp: sidecarStamp(now) });
+  await fionaPost(http, device, 'cde', `/FionaCDEServiceEngine/sidecar?type=${encodeURIComponent(type)}`, body);
+  const after = await fetchLastRead(http, device, asin, type);
+  if (after?.pos !== target) {
+    throw new FionaError(`write returned 200 but the position reads back as ${after?.pos ?? 'nothing'}, not ${target}`, null);
+  }
+  return { position: target };
 }
 
 // --- Device registration (one-time, normally client-side via the CLI) ---------
@@ -391,6 +470,6 @@ export async function fetchContent(
 ): Promise<Buffer> {
   const path =
     `/FionaCDEServiceEngine/FSDownloadContent?type=${encodeURIComponent(type)}` +
-    `&key=${encodeURIComponent(asin)}&is_archived_items=1&software_rev=${softwareRevision()}`;
+    `&key=${encodeURIComponent(asin)}&is_archived_items=1&software_rev=${device.softwareRev ?? softwareRevision()}`;
   return fionaGet(http, device, 'cde', path);
 }

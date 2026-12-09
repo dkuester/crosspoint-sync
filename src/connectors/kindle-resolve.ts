@@ -4,7 +4,6 @@ import { buildTextIndex, KindlePositionError, mapM0, offsetToXPath, xpathToOffse
 /**
  * From a Kindle position to a KOSync position, when a reference EPUB is at hand.
  *
- *
  * The position the device API reports (with the book's real guid) is a byte offset into the converted
  * MOBI7 text, markup included; the ruler is that text's length (the PalmDOC length of the converted
  * book). Its fraction `pos / ruler` is a good share of the book (0.36 points off on Wild Swans), and the
@@ -121,4 +120,29 @@ export function resolveKindlePosition(reference: TextEpub | null | undefined, kp
   const m = mapM0(index, kp);
   if (!m.xpath) return { ok: false, reason: 'no-place' };
   return { ok: true, progress: m.xpath, fraction: m.fraction, offset: m.offset, model: 'share' };
+}
+
+/**
+ * The inverse of the reading direction, for writing: a KOSync XPath in the reference to a Kindle position,
+ * `pos = offset x ruler / text length` with the converted book's length as the ruler. Reading a position and
+ * writing it back gives the same number (no drift, no echo loop). Null when the XPath does not land in the reference.
+ */
+export function positionFromProgress(
+  reference: TextEpub | null | undefined, xpath: string, ruler: number
+): { position: number; offset: number } | null {
+  if (!reference || !Number.isFinite(ruler) || ruler <= 0) return null;
+  let index;
+  try {
+    index = indexOf(reference);
+  } catch (err) {
+    if (err instanceof KindlePositionError) return null;
+    throw err;
+  }
+  if (!index.totalChars) return null;
+  const offset = xpathToOffset(index, xpath);
+  if (offset == null) return null;
+  const clamped = Math.max(0, Math.min(offset, index.totalChars));
+  const bytes = byteModelOf(index);
+  if (bytes) return { position: Math.max(0, Math.min(ruler, Math.round(bytesFromOffset(index, bytes, clamped, ruler)))), offset: clamped };
+  return { position: Math.round((clamped * ruler) / index.totalChars), offset: clamped };
 }

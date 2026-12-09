@@ -129,6 +129,18 @@ describe('kindle connector', () => {
     expect(m?.confidence).toBeGreaterThan(0.6);
   });
 
+  it('matches a Send-to-Kindle document by its 32-character content id, from the page read by the extension', async () => {
+    const id = 'TESTDOC0000000000000000000000000A1';
+    const cred = testCred([{ asin: id, title: 'Words of Radiance', author: null, type: 'PDOC' }]);
+    const m = await kindleConnector.match(
+      cred,
+      { document: DOC, title: 'Words of Radiance', author: 'Brandon Sanderson', filename: null },
+      fionaFake().transport
+    );
+    expect(m?.externalId).toBe(`PDOC:${id}`);
+    expect(parseExternalId(m!.externalId)).toEqual({ type: 'PDOC', asin: id });
+  });
+
   it('cannot match without a library snapshot', async () => {
     const m = await kindleConnector.match(
       testCred(),
@@ -314,10 +326,11 @@ describe('kindle connector', () => {
     it('does not ask for the file again at every poll after a server error', async () => {
       const fake = fionaFake({ contentStatus: 500, lastReadXml: lastReadAt(5000) });
       const match = m('B0BACKOFF01');
-      await expect(kindleConnector.pullProgress!(testCred(), match, fake.transport, 0)).rejects.toBeDefined();
+      const cred = testCred(); // the same device polling twice
+      await expect(kindleConnector.pullProgress!(cred, match, fake.transport, 0)).rejects.toBeDefined();
       expect(downloads(fake.calls)).toBe(1);
       // Within the back-off: skipped quietly, no second download.
-      expect(await kindleConnector.pullProgress!(testCred(), match, fake.transport, 0)).toBeNull();
+      expect(await kindleConnector.pullProgress!(cred, match, fake.transport, 0)).toBeNull();
       expect(downloads(fake.calls)).toBe(1);
     });
 
@@ -327,9 +340,10 @@ describe('kindle connector', () => {
       saveMatch(db, 1, 'kindle', DOC, match, 'manual');
       saveEpubMap({ db, userId: 1 }, 'kindle', match.externalId, referenceMap(10000));
       const fake = fionaFake({ contentStatus: 500, lastReadXml: lastReadAt(5200) });
-      await expect(kindleConnector.pullProgress!(testCred(), match, fake.transport, 0, { db, userId: 1 })).rejects.toBeDefined();
+      const cred = testCred(); // the same device polling twice
+      await expect(kindleConnector.pullProgress!(cred, match, fake.transport, 0, { db, userId: 1 })).rejects.toBeDefined();
       // Within the back-off: skipped quietly, and still no percentage invented from the reference.
-      expect(await kindleConnector.pullProgress!(testCred(), match, fake.transport, 0, { db, userId: 1 })).toBeNull();
+      expect(await kindleConnector.pullProgress!(cred, match, fake.transport, 0, { db, userId: 1 })).toBeNull();
       void app;
     });
 
@@ -337,6 +351,16 @@ describe('kindle connector', () => {
       const fake = fionaFake({ contentStatus: 403, lastReadXml: lastReadAt(5000) });
       const first = await kindleConnector.pullProgress!(testCred(), m('B0NOREF0001'), fake.transport, 0).catch((e) => e);
       expect(first).toBeInstanceOf(Error);
+    });
+
+    it('does not let one device\'s refusal block a different device for the same book', async () => {
+      const fake = fionaFake({ contentStatus: 403, lastReadXml: lastReadAt(5000) });
+      const match = m('B0TWODEVS1');
+      await kindleConnector.pullProgress!(testCred(), match, fake.transport, 0).catch(() => undefined);
+      expect(downloads(fake.calls)).toBe(1);
+      // A different registration (new serial) is not blocked by the first one's refusal.
+      await kindleConnector.pullProgress!(testCred(), match, fake.transport, 0).catch(() => undefined);
+      expect(downloads(fake.calls)).toBe(2);
     });
   });
 
