@@ -276,8 +276,11 @@ function useHash() {
   const [hash, setHash] = useState(location.hash)
   const from = useRef(isBook(location.hash) ? '#/' : location.hash || '#/')
   useEffect(() => {
-    const on = () => {
+    const on = (e) => {
+      // A page can update its own URL without a hashchange (Library tabs): take the URL just left.
+      const left = e?.oldURL ? new URL(e.oldURL).hash : ''
       if (!isBook(location.hash)) from.current = location.hash || '#/'
+      else if (!isBook(left)) from.current = left || '#/'
       setHash(location.hash)
       window.scrollTo(0, 0)
     }
@@ -483,6 +486,23 @@ function Home({ session, onSession, onLogout, theme }) {
     () => api.activity(session), [session], undefined, () => cached.activity(session),
     { retries: 2, reportRefreshErrors: true, initialUpdatedAt: () => cached.activityUpdatedAt(session) }
   )
+  // The server is still finding page counts: ask again after every answer, failed ones included,
+  // until it's done. A set of searches can take half a minute, so give up only after a minute
+  // without progress. A refresh after giving up (tab switch, Retry) starts a new minute.
+  const counting = useRef({ last: null, stuck: 0, stopped: false })
+  useEffect(() => {
+    if (activityLoading) return
+    const pending = activity?.page_counts_pending ?? 0
+    const c = counting.current
+    if (c.stopped) c.stuck = 0
+    else c.stuck = c.last !== null && pending >= c.last ? c.stuck + 1 : 0
+    c.last = pending || null
+    c.stopped = !pending || c.stuck >= 20
+    if (c.stopped) return
+    const timer = setTimeout(reloadActivity, 3000)
+    return () => clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activity, activityLoading])
   useEffect(() => {
     updateWidget({ session, books, summary, activity, goals })
   }, [session, books, summary, activity, goals, includeCrossPaper])
@@ -571,7 +591,7 @@ function Home({ session, onSession, onLogout, theme }) {
         }}
       />
     )
-  else page = <Library session={session} books={books} summary={summary} activity={activity} />
+  else page = <Library session={session} books={books} summary={summary} activity={activity} tab={route === 'library' ? id : undefined} />
 
   return (
     <div className="app-layout min-h-screen-safe md:flex md:pl-60 lg:pl-64">
@@ -583,7 +603,7 @@ function Home({ session, onSession, onLogout, theme }) {
           </div>
         )}
         {/* Settings opens from the Library only; sub-screens have a back link instead. */}
-        {parts.length < 2 && NAV[0].active(route) && <SettingsLink />}
+        {(parts.length < 2 || route === 'library') && NAV[0].active(route) && <SettingsLink />}
         <RefreshPill active={booksLoading && !!books && !pulling} />
         <Toaster />
         {page}

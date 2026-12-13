@@ -552,7 +552,7 @@ Response: `{"until": 1752345678}`.
 Uploads measured reading-session checkpoints alongside the existing counters.
 
 ```json
-{"device_id":"reader-id","items":[{"session_id":"stable-session-id","document":"0123456789abcdef0123456789abcdef","started_at":1609502400,"ended_at":1609503000,"seconds":600,"utc_offset_minutes":0}]}
+{"device_id":"reader-id","device_time":1609503100,"items":[{"session_id":"stable-session-id","document":"0123456789abcdef0123456789abcdef","started_at":1609502400,"ended_at":1609503000,"seconds":600,"utc_offset_minutes":0}]}
 ```
 
 Accepts 1–20 records. IDs are scoped to the authenticated user and device;
@@ -563,6 +563,11 @@ records the device's local timezone at capture. Active seconds must be at least
 A batch with a session that ends after the server's clock comes from a reader whose
 clock runs ahead: every session in it is stored moved back by that much, so the batch
 ends at the server's clock and its sessions keep their order and spacing.
+`device_time` (optional) is the reader's clock, the one that stamped the sessions, read
+as it builds the request. When it runs at least a minute and at most a day ahead of the
+server's clock, the batch moves back by that lead even when every session already ends
+in the past, or by the lead of its newest session when that is larger. A `device_time`
+behind the server's clock moves nothing.
 A session the account already holds from another device (such as history restored
 from the export) is recognized by the times the reader sent, before any move.
 Sessions ending more than a day ahead come from a faulty clock and are not stored. Undated reading remains in legacy
@@ -708,8 +713,11 @@ the Stats page shows, from every source: syncs, chosen start and finish dates, a
 ```json
 {"anchor_day": 9793, "days": 365, "history_b64": "...", "reading_days": 53,
  "current_streak": 2, "longest_streak": 6, "books_finished": 496, "finished_this_year": 31,
- "pages_read": 142177, "seconds": 2880, "sessions": 0, "today_seconds": 420, "week_seconds": 2880}
+ "pages_read": 142177, "page_counts_pending": 0, "seconds": 2880, "sessions": 0, "today_seconds": 420,
+ "week_seconds": 2880}
 ```
+
+- `page_counts_pending` works as in `/stats/activity`: above 0, `pages_read` is still missing some books.
 
 - `tz` is the caller's UTC offset in minutes as JS `getTimezoneOffset()` gives it. It decides what "today" and "this year" are.
 - `anchor_day` is today, as days since 2000-01-01. In `history_b64`, bit N (LSB-first per byte) is set when day
@@ -880,6 +888,11 @@ CrossPoint, KOReader). Every progress change is logged server-side. `tz` is the 
  "days": [{"day": "2026-09-28", "pages": 56, "syncs": 4,
            "books": [{"document": "...", "pages": 56, "syncs": 4, "from": 0.41, "to": 0.55}]}]}
 ```
+
+A book's `page_count` is looked up online the first time it is needed, up to 25 books per request.
+The answer waits at most 3 seconds for that; a slower lookup keeps running on the server and its
+page count is in a later answer. `page_counts_pending` is how many books are still waiting for a
+lookup: while it is above 0, ask again after a few seconds.
 
 Pages are print pages (furthest percent x page count), not screen pages. A day's `pages` counts only
 forward progress after a book's first logged sync, as a running max across devices; `syncs` counts

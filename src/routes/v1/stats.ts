@@ -21,7 +21,7 @@ import { resolveDocument, statsAliases, statsDocuments } from '../../models/merg
 import type { HttpTransport } from '../../connectors/types.js';
 import { bookorbitExclusions, readBookorbitStats } from '../../models/bookorbit-stats.js';
 
-import { SEED_UTC_OFFSET, storeReadingSessions } from '../../models/reading-sessions.js';
+import { SEED_UTC_OFFSET, sessionDays, storeReadingSessions, type MeasuredSession } from '../../models/reading-sessions.js';
 import { combineReadingStreak } from '../../models/reading-streak.js';
 import { importBookorbitStats } from '../../connectors/bookorbit-stats.js';
 import { seedStatsCounters, storeStatsDays, storeStatsSnapshot } from '../../models/stats-counters.js';
@@ -34,6 +34,8 @@ const MAX_ACTIVITY_BOOKS = 50;
 const DEFAULT_BOOK_PAGE = 50;
 const MAX_BOOK_PAGE = 200;
 const MAX_INFO_LOOKUPS = 25;
+// How long a stats answer waits for those lookups; slower ones finish after it.
+const LOOKUP_WAIT_MS = 3000;
 // Estimated reading time per print page (about 300 words at 240 words a minute) for days known only
 // from progress syncs, in the session log export.
 const SECONDS_PER_PAGE = 75;
@@ -115,17 +117,30 @@ function deviceIdFrom(o: Record<string, unknown>): string | null {
 export function statsRoutes(db: DB, http?: HttpTransport): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
 
-  async function activityFor(userId: number, tz: number) {
-    // Books never looked up yet get their page count now (bounded per request).
-    const pending = db
-      .prepare(
-        `SELECT document FROM documents WHERE user_id = ? AND (title IS NOT NULL OR filename IS NOT NULL)
-           AND cover_checked_at IS NULL LIMIT ?`
-      )
-      .all(userId, MAX_INFO_LOOKUPS) as { document: string }[];
-    await Promise.all(pending.map((d) => documentInfo(db, userId, d.document, http).catch(() => null)));
+  // Users whose page count lookups are still running, so a reload doesn't start the same ones again.
+  const lookingUp = new Set<number>();
 
-    return readingActivity(db, userId, tz);
+  async function activityFor(userId: number, tz: number) {
+    // Books never looked up yet get their page count (bounded per request). A slow book catalog
+    // finishes in the background: the answer waits at most LOOKUP_WAIT_MS for it.
+    // As in documentInfo: a book with a cover and a page count (e.g. from Hardcover) needs no search.
+    const unchecked = `FROM documents WHERE user_id = ? AND (title IS NOT NULL OR filename IS NOT NULL) AND cover_checked_at IS NULL
+      AND (cover_url IS NULL OR page_count IS NULL)`;
+    if (!lookingUp.has(userId)) {
+      const pending = db.prepare(`SELECT document ${unchecked} LIMIT ?`).all(userId, MAX_INFO_LOOKUPS) as { document: string }[];
+      if (pending.length) {
+        lookingUp.add(userId);
+        const lookups = Promise.all(pending.map((d) => documentInfo(db, userId, d.document, http).catch(() => null)))
+          .finally(() => lookingUp.delete(userId));
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([lookups, new Promise((resolve) => { timer = setTimeout(resolve, LOOKUP_WAIT_MS); })]);
+        clearTimeout(timer);
+      }
+    }
+
+    // Books whose page count is still being searched for: the app says so and asks again.
+    const { n } = db.prepare(`SELECT COUNT(*) AS n ${unchecked}`).get(userId) as { n: number };
+    return { ...readingActivity(db, userId, tz), page_counts_pending: n };
   }
 
 
@@ -140,7 +155,7 @@ export function statsRoutes(db: DB, http?: HttpTransport): Hono<AppEnv> {
       return kosyncError(c, 403, 2003, 'Invalid request');
     }
     const userId = c.get('user').id;
-    const result = storeReadingSessions(db, userId, deviceId, body.items, now);
+    const result = storeReadingSessions(db, userId, deviceId, body.items, now, body.device_time);
     if (result.refused.length) {
       const reasons: Record<string, number> = {};
       for (const r of result.refused) reasons[r.reason] = (reasons[r.reason] ?? 0) + 1;
@@ -148,7 +163,8 @@ export function statsRoutes(db: DB, http?: HttpTransport): Hono<AppEnv> {
     }
     if (result.clockLead > 0) {
       console.warn(JSON.stringify({ msg: 'reading sessions moved back to the server clock', user_id: userId,
-        device_id: deviceId, clock_lead_seconds: result.clockLead }));
+        device_id: deviceId, clock_lead_seconds: result.clockLead,
+        device_time_lead_seconds: Number.isSafeInteger(body.device_time) ? body.device_time - now : null }));
     }
     for (const document of new Set<string>(result.documents.map((d) => resolveDocument(db, userId, d)))) {
       void importBookorbitStats(db, userId, http, { document }).catch(() => {});
@@ -411,9 +427,25 @@ export function statsRoutes(db: DB, http?: HttpTransport): Hono<AppEnv> {
     for (const list of [...days.values(), imported.daily]) {
       for (const d of list) combinedDays.set(d.date, (combinedDays.get(d.date) ?? 0) + d.seconds);
     }
+    const combined = combineBookStats(snapshots);
+    // Readers that upload only measured sessions (CrossPoint 2.1) have no snapshot. Sessions and
+    // snapshots measure the same reading, so take whichever saw more, in total and per day, as the overview does.
+    const sessions = db.prepare(`SELECT started_at, ended_at, seconds, utc_offset_minutes FROM reading_sessions
+      WHERE user_id = ? AND document IN (${documents.map(() => '?').join(',')})`).all(user.id, ...documents) as MeasuredSession[];
+    if (sessions.length) {
+      const perDay = new Map<string, number>();
+      for (const session of sessions) {
+        for (const d of sessionDays(session)) perDay.set(d.date, (perDay.get(d.date) ?? 0) + d.seconds);
+      }
+      combined.seconds = Math.max(combined.seconds, sessions.reduce((n, session) => n + session.seconds, 0));
+      combined.sessions = Math.max(combined.sessions, sessions.length);
+      for (const [date, seconds] of perDay) combinedDays.set(date, Math.max(combinedDays.get(date) ?? 0, seconds));
+      const first = Date.parse(`${[...perDay.keys()].sort()[0]}T00:00:00Z`) / 1000;
+      if (first && (!combined.start_date || first < combined.start_date)) combined.start_date = first;
+    }
     return c.json({
       document,
-      combined: { ...combineBookStats(snapshots), daily: sortedDays(combinedDays) },
+      combined: { ...combined, daily: sortedDays(combinedDays) },
       bookorbit: bookorbitExclusions(imported),
       devices: [...rows.map((r) => ({
         device_id: r.device_id,
@@ -568,6 +600,7 @@ export function statsRoutes(db: DB, http?: HttpTransport): Hono<AppEnv> {
         books_finished: countable.filter(b => b.completed || b.finished_at).length,
         finished_this_year: finished.filter((b) => new Date((b.finished_at! - tz * 60) * 1000).getUTCFullYear() === year).length,
         pages_read: pages,
+        page_counts_pending: activity.page_counts_pending,
         // Reading time as the reader measured it (devices that upload stats); none for synced-only books.
         seconds: time.seconds,
         sessions: time.sessions,

@@ -202,6 +202,38 @@ describe('account-wide measured reading sessions', () => {
     expect(await f.get('summary')).toMatchObject({ sessions: 1 });
   });
 
+  it('moves sessions that already look past back by the lead of the clock the reader reports', async () => {
+    const f = await fixture();
+    // Server 18:00Z; the reader's clock runs two hours ahead. 11:00-11:30Z read, stamped 13:00-13:30Z.
+    const morning = f.session('morning', '2026-10-24T13:00:00Z', 1800);
+    const deviceTime = Date.parse('2026-10-24T20:00:00Z') / 1000;
+    expect(await f.put('sessions', { device_id: 'stock', device_time: deviceTime, items: [morning] }))
+      .toMatchObject({ accepted_session_ids: ['morning'], refused: [] });
+    expect(await f.get('summary')).toMatchObject({ seconds: 1800, sessions: 1, tod: [1800, 0, 0, 0] });
+  });
+
+  it('moves nothing for a reported clock that is right, behind or a fault', async () => {
+    const f = await fixture();
+    const now = Date.parse('2026-10-24T18:00:00Z') / 1000;
+    // Each batch one 30-minute afternoon session; afternoon is where it stays.
+    const cases = [now + 30, now - 7200, now + 2 * 86400, 'soon'];
+    for (const [i, deviceTime] of cases.entries()) {
+      expect(await f.put('sessions', { device_id: 'stock', device_time: deviceTime,
+        items: [f.session(`s${i}`, `2026-10-24T1${2 + i}:00:00Z`, 1800)] }))
+        .toMatchObject({ refused: [] });
+    }
+    expect(await f.get('summary')).toMatchObject({ seconds: 7200, sessions: 4, tod: [0, 7200, 0, 0] });
+  });
+
+  it('moves a batch by the larger of the reported lead and its newest session\'s', async () => {
+    const f = await fixture();
+    // The reader reports a clock 30 minutes ahead, yet its session seems to end at 19:00Z: an hour ahead.
+    const late = f.session('late', '2026-10-24T18:30:00Z', 1800);
+    await f.put('sessions', { device_id: 'stock', device_time: Date.parse('2026-10-24T18:30:00Z') / 1000, items: [late] });
+    // Stored as 17:30-18:00Z.
+    expect(await f.get('summary')).toMatchObject({ seconds: 1800, tod: [0, 1800, 0, 0] });
+  });
+
   it('moves a whole batch back by one amount so equal sessions from a clock ahead stay distinct', async () => {
     const f = await fixture();
     // Server 18:00Z. Two 60-second sessions of one book that seem to end 90 and 210 seconds ahead.
@@ -304,5 +336,23 @@ describe('account-wide measured reading sessions', () => {
     expect(await f.put('sessions', { device_id: 'stock', items: [other, f.session('today', '2026-10-24T00:00:00Z', 300)] }))
       .toMatchObject({ refused: [{ session_id: 'taken', reason: 'conflict' }] });
     expect((await f.get('summary')).daily).toMatchObject([{ date: '2026-10-23', seconds: 600 }, { date: '2026-10-24', seconds: 300 }]);
+  });
+
+  it('shows a book read only on a sessions-only reader with its time and sessions', async () => {
+    const f = await fixture();
+    await f.put('sessions', { device_id: 'stock', items: [
+      f.session('a', '2026-10-22T20:00:00Z', 1800), f.session('b', '2026-10-24T01:00:00Z', 1200, -300),
+    ] });
+    const book = async () => (await f.get('books/' + DOC)).combined;
+    expect(await book()).toMatchObject({ seconds: 3000, sessions: 2,
+      start_date: Date.parse('2026-10-22T00:00:00Z') / 1000,
+      daily: [{ date: '2026-10-22', seconds: 1800 }, { date: '2026-10-23', seconds: 1200 }] });
+
+    // A snapshot that saw more of the same reading wins; it doesn't add to the sessions.
+    await f.put('books', { device_id: 'crossink', items: [{ document: DOC, v: 5, sessions: 3, seconds: 3600, pages: 40,
+      completed: false, avg_fwd: 0, pace_n: 0, eta: 0, start_manual: false, finish_manual: false,
+      start_date: Date.parse('2026-10-21T00:00:00Z') / 1000, finished_date: 0, tod: [0, 0, 0, 0], dow: [0, 0, 0, 0, 0, 0, 0] }] });
+    expect(await book()).toMatchObject({ seconds: 3600, sessions: 3, pages: 40,
+      start_date: Date.parse('2026-10-21T00:00:00Z') / 1000 });
   });
 });
